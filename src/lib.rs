@@ -36,6 +36,7 @@ mod lexer;
 mod object;
 mod page;
 mod text;
+mod truetype;
 
 pub use document::Document;
 pub use error::{Error, Result};

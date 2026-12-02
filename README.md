@@ -39,8 +39,11 @@ for page in document.pages() {
 | Fonts | Type 1, TrueType, Type 3, Type 0/CID; encodings with differences; ToUnicode and embedded CMaps; the Core 14 metrics, and a viewer's substitution for fonts that are neither embedded nor measured |
 | Content | the full text state, form XObjects, paths (for ruling lines), inline and XObject images (counted) |
 
-Font programs are not parsed: widths, encodings and CMaps place every glyph, and glyph boxes come from
-the Core 14 metrics or the font descriptor.
+Widths, encodings and CMaps place every glyph. Glyph boxes, which decide how tall a word is and so
+which line it joins, are measured the way PdfPig measures them: from an embedded TrueType program's
+`glyf` table (an empty glyph is as wide as its advance), from a Type 3 glyph's `d1`, from the Core 14
+metrics (a glyph with no ink stands one em tall), else from the font descriptor. Outlines are never
+interpreted, and no system fonts are read, so a file reads the same on every machine.
 
 ## Examples
 

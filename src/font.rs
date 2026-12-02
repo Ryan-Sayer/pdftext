@@ -1,6 +1,6 @@
 //! Fonts (ISO 32000-1 §9.6–9.8): what each code in a string means as text, and how wide it is.
-//! Font programs are never parsed; widths, encodings, CMaps and the Core 14 metrics are enough to
-//! place every glyph, and a viewer's substitution covers the rest.
+//! Widths, encodings, CMaps and the Core 14 metrics place every glyph; an embedded TrueType program
+//! is read only for its glyph boxes, so each letter is as tall as it is drawn.
 
 use std::collections::HashMap;
 
@@ -8,6 +8,7 @@ use crate::cmap::CMap;
 use crate::document::Document;
 use crate::encoding::{self, BaseEncoding, StandardFont};
 use crate::object::{Dictionary, Object};
+use crate::truetype::TrueType;
 
 /// One code out of a shown string.
 #[derive(Debug, Clone)]
@@ -36,6 +37,8 @@ enum Kind {
         cmap: CMap,
         widths: HashMap<u32, f64>,
         default_width: f64,
+        /// An embedded TrueType program and its CID-to-glyph map (`None` is the identity).
+        glyphs: Option<Box<(TrueType, Option<Vec<u16>>)>>,
     },
 }
 
@@ -141,6 +144,8 @@ impl Font {
             }
         }
 
+        let program = descriptor.and_then(|d| embedded_truetype(doc, d));
+
         // Widths: the dictionary, else the Core 14 metrics by glyph name, else MissingWidth.
         let missing = metric(b"MissingWidth").unwrap_or(0.0);
         let mut widths = [missing; 256];
@@ -153,7 +158,32 @@ impl Font {
                 });
                 if let Some(g) = glyph {
                     widths[code] = f64::from(g.width);
-                    boxes[code] = Some(g.bbox.map(f64::from));
+                    let mut b = g.bbox.map(f64::from);
+                    // A Core 14 glyph with no ink (a space) stands one em tall, as PdfPig measures it,
+                    // so a run of spaces still has the height of the line it sits on.
+                    if b[3] <= b[1] && !embedded && subtype != b"TrueType" {
+                        b = [b[0], 0.0, b[2], 1000.0];
+                    }
+                    boxes[code] = Some(b);
+                }
+            }
+        }
+        if let Some(font) = &program {
+            for code in 0..256usize {
+                if let Some(b) = simple_glyph(font, code as u32, flags & 4 != 0, text[code].as_deref(), names[code].as_deref())
+                    .and_then(|g| font.glyph_box(g))
+                {
+                    boxes[code] = Some(b.map(|v| v * 1000.0));
+                }
+            }
+        }
+        if subtype == b"Type3"
+            && let Object::Dictionary(procs) = doc.dict_get(dict, b"CharProcs")
+        {
+            for code in 0..256usize {
+                let Some(name) = names[code].as_deref() else { continue };
+                if let Some(Object::Stream(s)) = procs.get(name.as_bytes()).map(|o| doc.resolve(o)) {
+                    boxes[code] = type3_glyph_box(&doc.decode_stream(&s));
                 }
             }
         }
@@ -234,22 +264,23 @@ impl Font {
         let descriptor = descriptor.as_dict();
         let metric = |key: &[u8]| descriptor.and_then(|d| doc.dict_get(d, key).as_f64());
         let (ascent, descent) = vertical_metrics(metric(b"Ascent"), metric(b"Descent"), None, descriptor.and_then(|d| bbox_of(doc, d)));
+        let glyphs = descriptor.and_then(|d| embedded_truetype(doc, d)).map(|font| {
+            let map = match doc.dict_get(&cid_font, b"CIDToGIDMap") {
+                Object::Stream(s) => Some(doc.decode_stream(&s).as_chunks::<2>().0.iter().map(|b| u16::from_be_bytes(*b)).collect()),
+                _ => None,
+            };
+            Box::new((font, map))
+        });
         Self {
             shapes: encoding::substitute(&base),
             name: base,
-            kind: Kind::Composite { cmap, widths, default_width },
+            kind: Kind::Composite { cmap, widths, default_width, glyphs },
             to_unicode,
             scale_x: 0.001,
             scale_y: 0.001,
             ascent,
             descent,
         }
-    }
-
-    /// How many points one unit of font size draws at: 1 for ordinary fonts; for a Type 3 font, whose
-    /// glyph space is its own, the height of its font box in text space.
-    pub fn size_factor(&self) -> f64 {
-        if (self.scale_y - 0.001).abs() < 1e-12 { 1.0 } else { ((self.ascent - self.descent) * self.scale_y).abs() }
     }
 
     /// Splits a shown string into glyphs.
@@ -268,9 +299,16 @@ impl Font {
                     let c = code as usize & 0xFF;
                     (widths[c], text[c].clone(), boxes[c])
                 }
-                Kind::Composite { cmap, widths, default_width } => {
+                Kind::Composite { cmap, widths, default_width, glyphs } => {
                     let cid = cmap.to_cid(code, length);
-                    (widths.get(&cid).copied().unwrap_or(*default_width), None, None)
+                    let bbox = glyphs.as_deref().and_then(|(font, map)| {
+                        let glyph = match map {
+                            Some(map) => *map.get(cid as usize)?,
+                            None => u16::try_from(cid).ok()?,
+                        };
+                        font.glyph_box(glyph).map(|b| b.map(|v| v * 1000.0))
+                    });
+                    (widths.get(&cid).copied().unwrap_or(*default_width), None, bbox)
                 }
             };
             let text = self
@@ -316,6 +354,50 @@ fn name_for(font: &StandardFont, text: &str) -> Option<String> {
     font.glyphs.iter().find(|g| encoding::glyph_to_unicode(g.name).as_deref() == Some(text)).map(|g| g.name.to_owned())
 }
 
+/// A Type 3 glyph's box from the `d1` that opens its procedure (`wx wy llx lly urx ury d1`), in
+/// glyph space. A `d0` glyph declares no box.
+fn type3_glyph_box(procedure: &[u8]) -> Option<[f64; 4]> {
+    let head = &procedure[..procedure.len().min(256)];
+    let tokens: Vec<&[u8]> = head.split(|b| b.is_ascii_whitespace()).filter(|t| !t.is_empty()).collect();
+    let at = tokens.iter().position(|t| *t == b"d1" || *t == b"d0")?;
+    if tokens[at] != b"d1" || at < 6 {
+        return None;
+    }
+    let n: Vec<f64> = tokens[at - 4..at].iter().filter_map(|t| std::str::from_utf8(t).ok()?.parse().ok()).collect();
+    (n.len() == 4).then(|| [n[0].min(n[2]), n[1].min(n[3]), n[0].max(n[2]), n[1].max(n[3])])
+}
+
+/// The descriptor's embedded TrueType program, when it has one that parses.
+fn embedded_truetype(doc: &Document, descriptor: &Dictionary) -> Option<TrueType> {
+    match doc.dict_get(descriptor, b"FontFile2") {
+        Object::Stream(s) => TrueType::parse(doc.decode_stream(&s)),
+        _ => None,
+    }
+}
+
+/// The glyph a simple TrueType font draws for a code (ISO 32000-1 §9.6.6.4): a symbolic font through
+/// its (3,0) table, where codes may sit at 0xF000 and up, or its (1,0) table; a non-symbolic one by
+/// the code's Unicode value through (3,1), else by code through (1,0); then by glyph name in `post`.
+fn simple_glyph(font: &TrueType, code: u32, symbolic: bool, text: Option<&str>, name: Option<&str>) -> Option<u16> {
+    let by_code = || {
+        [code, 0xF000 + code, 0xF100 + code, 0xF200 + code]
+            .into_iter()
+            .find_map(|c| font.lookup(3, 0, c))
+            .or_else(|| font.lookup(1, 0, code))
+    };
+    let unicode = text.and_then(|t| {
+        let mut chars = t.chars();
+        let c = chars.next()?;
+        chars.next().is_none().then_some(u32::from(c))
+    });
+    let found = if symbolic {
+        by_code().or_else(|| unicode.and_then(|u| font.lookup(3, 1, u)))
+    } else {
+        unicode.and_then(|u| font.lookup(3, 1, u)).or_else(|| font.lookup(1, 0, code)).or_else(by_code)
+    };
+    found.or_else(|| name.and_then(|n| font.glyph_named(n))).or_else(|| font.lookup_any(code))
+}
+
 fn bbox_of(doc: &Document, descriptor: &Dictionary) -> Option<[f64; 4]> {
     let b: Vec<f64> = doc.dict_get(descriptor, b"FontBBox").as_array()?.iter().filter_map(|o| doc.resolve(o).as_f64()).collect();
     (b.len() == 4).then(|| [b[0], b[1], b[2], b[3]])
@@ -326,4 +408,16 @@ fn vertical_metrics(ascent: Option<f64>, descent: Option<f64>, standard: Option<
         ascent.filter(|a| *a > 0.0).or(standard.map(|s| f64::from(s.ascent)).filter(|a| *a > 0.0)).or(bbox.map(|b| b[3])).unwrap_or(750.0);
     let descent = descent.filter(|d| *d < 0.0).or(standard.map(|s| f64::from(s.descent))).or(bbox.map(|b| b[1])).unwrap_or(-250.0);
     (ascent, descent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::type3_glyph_box;
+
+    #[test]
+    fn type3_box_comes_from_d1() {
+        assert_eq!(type3_glyph_box(b"16 0 3 0 13 19 d1 q 10 0 0 19 3 0 cm BI"), Some([3.0, 0.0, 13.0, 19.0]));
+        assert_eq!(type3_glyph_box(b"16 0 d0 0 0 m 5 5 l S"), None);
+        assert_eq!(type3_glyph_box(b"q Q"), None);
+    }
 }

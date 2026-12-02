@@ -468,7 +468,7 @@ impl Interpreter<'_> {
             ];
             let bbox = Rect::bounding(&corners).unwrap_or(Rect::new(start.x, start.y, end.x, end.y));
             let scale = tm.multiply(&state.ctm);
-            let point_size = (text.size * font.size_factor() * scale.vertical_scale() * 100.0).round() / 100.0;
+            let point_size = (text.size * scale.vertical_scale() * 100.0).round() / 100.0;
             let orientation = orientation(start, end, &trm);
 
             self.out.letters.push(Letter {
