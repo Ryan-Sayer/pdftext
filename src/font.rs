@@ -43,6 +43,8 @@ enum Kind {
 #[derive(Debug)]
 pub(crate) struct Font {
     pub name: String,
+    /// The standard font whose glyph heights stand in for this font's.
+    shapes: &'static StandardFont,
     kind: Kind,
     to_unicode: Option<CMap>,
     /// Glyph space to text space: 0.001 except for Type 3 fonts.
@@ -175,6 +177,7 @@ impl Font {
         };
 
         Self {
+            shapes: encoding::substitute(&base),
             name: base,
             kind: Kind::Simple { text: Box::new(text), widths: Box::new(widths), boxes: Box::new(boxes) },
             to_unicode,
@@ -232,6 +235,7 @@ impl Font {
         let metric = |key: &[u8]| descriptor.and_then(|d| doc.dict_get(d, key).as_f64());
         let (ascent, descent) = vertical_metrics(metric(b"Ascent"), metric(b"Descent"), None, descriptor.and_then(|d| bbox_of(doc, d)));
         Self {
+            shapes: encoding::substitute(&base),
             name: base,
             kind: Kind::Composite { cmap, widths, default_width },
             to_unicode,
@@ -277,9 +281,14 @@ impl Font {
                 .unwrap_or_else(|| char::from_u32(code).filter(|c| !c.is_control()).map(String::from).unwrap_or_default());
 
             let advance = width * self.scale_x;
+            let is_type3 = (self.scale_y - 0.001).abs() > 1e-12;
             let bbox = match bbox {
                 Some(b) => [b[0] * self.scale_x, b[1] * self.scale_y, b[2] * self.scale_x, b[3] * self.scale_y],
-                None => [0.0, self.descent * self.scale_y, advance, self.ascent * self.scale_y],
+                None => match text.chars().next().filter(|_| !is_type3).and_then(|c| encoding::vertical_extent(self.shapes, c)) {
+                    // Heights from the standard font's matching glyph, widths from this font.
+                    Some((low, high)) => [0.0, f64::from(low) * 0.001, advance, f64::from(high) * 0.001],
+                    None => [0.0, self.descent * self.scale_y, advance, self.ascent * self.scale_y],
+                },
             };
             out.push(Glyph { code, length, text, advance, bbox });
         }

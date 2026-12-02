@@ -16,6 +16,12 @@ pub(crate) struct AfmGlyph {
     pub bbox: [i32; 4],
 }
 
+impl std::fmt::Debug for StandardFont {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "StandardFont({})", self.name)
+    }
+}
+
 impl StandardFont {
     pub fn glyph(&self, name: &str) -> Option<&AfmGlyph> {
         self.glyphs.binary_search_by(|g| g.name.cmp(name)).ok().map(|i| &self.glyphs[i])
@@ -34,6 +40,29 @@ impl StandardFont {
 }
 
 include!(concat!(env!("OUT_DIR"), "/tables.rs"));
+
+/// A character's vertical extent in a standard font, in thousandths of an em: how far below and
+/// above the baseline its ink reaches. Used for fonts with no metrics of their own, so a lower-case
+/// `a` is as short as it really is and line grouping is not thrown by ascender-height boxes.
+pub(crate) fn vertical_extent(font: &'static StandardFont, c: char) -> Option<(i32, i32)> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static MAPS: [OnceLock<HashMap<char, (i32, i32)>>; 14] = [const { OnceLock::new() }; 14];
+    let index = STANDARD_FONTS.iter().position(|f| std::ptr::eq(f, font))?;
+    let map = MAPS[index].get_or_init(|| {
+        let mut map = HashMap::new();
+        for g in font.glyphs {
+            if let Some(text) = glyph_to_unicode(g.name)
+                && let Some(ch) = text.chars().next()
+                && text.chars().count() == 1
+            {
+                map.entry(ch).or_insert((g.bbox[1], g.bbox[3]));
+            }
+        }
+        map
+    });
+    map.get(&c).copied()
+}
 
 /// One of the fourteen standard fonts by its exact name.
 pub(crate) fn standard_font(name: &str) -> Option<&'static StandardFont> {
