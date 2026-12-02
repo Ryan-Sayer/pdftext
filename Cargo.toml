@@ -1,0 +1,30 @@
+[package]
+name = "pdfglyph"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Fast, pure-Rust PDF text extraction with geometry: every letter with its position, words, lines and the ruling lines drawn on the page."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Ryan-Sayer/pdfglyph"
+readme = "README.md"
+keywords = ["pdf", "text", "extraction", "parser", "tables"]
+categories = ["parser-implementations", "text-processing"]
+exclude = ["tests/fixtures/*"]
+
+[dependencies]
+aes = "0.8.4"
+md-5 = "0.10.6"
+miniz_oxide = "0.8.9"
+sha2 = "0.10.9"
+thiserror = "2.0.21"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
