@@ -37,6 +37,9 @@ impl std::fmt::Debug for Document {
 /// The objects of one object stream: (number, object), in order.
 type ObjectStream = Vec<(u32, Object)>;
 
+/// The largest object number `save_decrypted` will write a table for.
+const MAX_OBJECT_NUMBER: u32 = 8_000_000;
+
 /// How deep references may chain before a file is treated as cyclic.
 const MAX_RESOLVE: usize = 32;
 
@@ -89,6 +92,43 @@ impl Document {
             return Err(Error::Damaged("the document catalog is missing"));
         }
         Ok(doc)
+    }
+
+    /// The file rewritten without its encryption: every string and stream decrypted, no `/Encrypt`,
+    /// a fresh classic cross-reference table. Works on a document opened with the user or the owner
+    /// password, and on one that was never encrypted (a plain, tidied copy).
+    ///
+    /// Only the current version of each live object is written, at generation zero, so an
+    /// incrementally updated file comes out as one flat revision. Object streams are unpacked into
+    /// ordinary objects, and streams keep their filters (only the encryption comes off). The output
+    /// depends only on the input bytes.
+    pub fn save_decrypted(&self) -> Result<Vec<u8>> {
+        let mut numbers: Vec<u32> = self.entries.iter().filter(|(_, e)| **e != Entry::Free).map(|(n, _)| *n).collect();
+        numbers.sort_unstable();
+        if numbers.last().is_some_and(|n| *n > MAX_OBJECT_NUMBER) {
+            return Err(Error::Damaged("an object number is too large to rewrite"));
+        }
+        let mut objects = Vec::with_capacity(numbers.len());
+        for number in numbers {
+            let id = ObjectId::new(number, 0);
+            if Some(id.number) == self.encrypt_id.map(|e| e.number) {
+                continue;
+            }
+            let object = self.get(id);
+            let skip = match &object {
+                Object::Null => true,
+                Object::Stream(s) => matches!(s.dict.name(b"Type"), Some(b"ObjStm" | b"XRef")),
+                _ => false,
+            };
+            if !skip {
+                objects.push((number, object));
+            }
+        }
+        let root = self.trailer.get(b"Root").cloned().ok_or(Error::Damaged("the document catalog is missing"))?;
+        let info = self.trailer.get(b"Info").cloned();
+        let id = self.trailer.get(b"ID").map(|o| self.resolve(o)).filter(|o| matches!(o, Object::Array(_)));
+        let version = header_version(&self.data);
+        Ok(crate::unlock::write_file(&version, &objects, root, info, id))
     }
 
     /// The trailer dictionary.
@@ -479,4 +519,17 @@ fn rebuild(data: &[u8]) -> Option<(HashMap<u32, Entry>, Dictionary)> {
         }
     }
     (!entries.is_empty()).then_some((entries, trailer))
+}
+
+/// The `1.x` of the `%PDF-1.x` header, `1.7` when there is none.
+fn header_version(data: &[u8]) -> String {
+    let head = &data[..data.len().min(1024)];
+    lexer::find(head, 0, b"%PDF-")
+        .map(|at| &head[at + 5..])
+        .and_then(|rest| {
+            let n = rest.iter().take_while(|b| b.is_ascii_digit() || **b == b'.').count();
+            let v = std::str::from_utf8(&rest[..n]).ok()?;
+            (v.len() == 3 && v.as_bytes()[1] == b'.').then(|| v.to_string())
+        })
+        .unwrap_or_else(|| "1.7".to_string())
 }

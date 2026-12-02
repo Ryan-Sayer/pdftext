@@ -1,6 +1,6 @@
 [package]
 name = "pdfglyph"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Fast, pure-Rust PDF text extraction with geometry: every letter with its position, words, lines and the ruling lines drawn on the page."

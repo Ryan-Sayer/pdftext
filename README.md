@@ -11,6 +11,7 @@ a figure is printed matters as much as what it says.
   yields what decoded before the damage.
 - **Encrypted files.** RC4 (40–128 bit), AES-128 and AES-256 (revisions 2–6), with the user or the
   owner password.
+- **Unlock.** `Document::save_decrypted()` writes the file back without its encryption (every string and stream decrypted, object streams unpacked, a fresh xref table); it reads back with identical text and letter positions.
 - **Geometry first.** Letters carry their baseline start and end, advance width, glyph box, size and
   orientation. Words are grouped by nearest neighbour, so kerning, justified text and letters drawn
   out of order still come out as words.
@@ -50,6 +51,7 @@ interpreted, and no system fonts are read, so a file reads the same on every mac
 ```sh
 cargo run --release --example text -- file.pdf [password…]
 cargo run --release --example letters -- file.pdf [count]
+cargo run --release --example unlock_check -- folder [--passwords-json file] [password…]
 ```
 
 ## Licence

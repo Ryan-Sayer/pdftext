@@ -37,6 +37,7 @@ mod object;
 mod page;
 mod text;
 mod truetype;
+mod unlock;
 
 pub use document::Document;
 pub use error::{Error, Result};
