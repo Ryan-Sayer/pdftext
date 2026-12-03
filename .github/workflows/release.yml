@@ -1,6 +1,6 @@
 name: Release
 
-# Push a tag like v0.2.0 (matching Cargo.toml's version) to test and publish a GitHub release.
+# Bump the version in Cargo.toml, then push a tag like v0.3.0 to test, publish to crates.io and make a GitHub release.
 on:
   push:
     tags: ["v*"]
@@ -31,7 +31,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" target/package/*.crate --generate-notes --title "$GITHUB_REF_NAME"
-      # Once the repository is public, publish to crates.io as well:
-      # - run: cargo publish --locked
-      #   env:
-      #     CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      - name: Publish to crates.io
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}

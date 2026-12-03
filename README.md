@@ -1,5 +1,7 @@
 # pdftext
 
+[![crates.io](https://img.shields.io/crates/v/pdftext.svg)](https://crates.io/crates/pdftext) [![docs.rs](https://img.shields.io/docsrs/pdftext)](https://docs.rs/pdftext)
+
 Pull text out of PDFs in Rust, and know exactly where every letter sits on the page.
 
 I built this because I needed to read tables out of generated reports (statements, invoices, that
