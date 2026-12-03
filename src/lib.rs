@@ -1,4 +1,4 @@
-//! # pdfglyph
+//! # pdftext
 //!
 //! Fast, pure-Rust PDF text extraction that keeps the geometry: every letter with where it sits, the
 //! words and lines they form, and the ruling lines drawn on the page. Built for reading tables out of
@@ -12,7 +12,7 @@
 //!
 //! ```no_run
 //! let bytes = std::fs::read("statement.pdf").unwrap();
-//! let document = pdfglyph::Document::open(bytes).unwrap();
+//! let document = pdftext::Document::open(bytes).unwrap();
 //! for page in document.pages() {
 //!     let content = page.content();
 //!     for line in content.lines() {

@@ -6,7 +6,7 @@ fn main() {
     let refs: Vec<&str> = passwords.iter().map(String::as_str).collect();
     let bytes = std::fs::read(&path).expect("read file");
     let started = std::time::Instant::now();
-    let document = match pdfglyph::Document::open_with_passwords(bytes, &refs) {
+    let document = match pdftext::Document::open_with_passwords(bytes, &refs) {
         Ok(d) => d,
         Err(e) => {
             eprintln!("{e}");

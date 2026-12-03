@@ -3,7 +3,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let path = args.next().expect("file");
     let count: usize = args.next().and_then(|c| c.parse().ok()).unwrap_or(40);
-    let document = pdfglyph::Document::open(std::fs::read(path).expect("read")).expect("open");
+    let document = pdftext::Document::open(std::fs::read(path).expect("read")).expect("open");
     let pages = document.pages();
     let content = pages[0].content();
     for l in content.letters.iter().take(count) {

@@ -1,5 +1,5 @@
 //! `save_decrypted` must read back identically: same text, letters and positions on every page.
-use pdfglyph::Document;
+use pdftext::Document;
 
 fn fingerprint(doc: &Document) -> Vec<String> {
     doc.pages()

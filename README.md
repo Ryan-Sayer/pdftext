@@ -1,52 +1,78 @@
-# pdfglyph
+# pdftext
 
-Fast, pure-Rust PDF text extraction that keeps the geometry: every letter with where it sits, the
-words and lines they form, and the ruling lines drawn on the page.
+Pull text out of PDFs in Rust, and know exactly where every letter sits on the page.
 
-Built for reading tables out of generated reports (statements, invoices, bordereaux), where *where*
-a figure is printed matters as much as what it says.
+I built this because I needed to read tables out of generated reports (statements, invoices, that
+kind of thing), and the options were either a C library you have to ship next to your app (pdfium)
+or crates that give you a blob of text with no positions. For tables, *where* a number is printed
+matters as much as the number, so this gives you both.
 
-- **Pure Rust.** No native libraries, no `unsafe`.
-- **Forgiving.** A broken cross-reference is rebuilt by scanning, as viewers do; a damaged stream
-  yields what decoded before the damage.
-- **Encrypted files.** RC4 (40–128 bit), AES-128 and AES-256 (revisions 2–6), with the user or the
-  owner password.
-- **Unlock.** `Document::save_decrypted()` writes the file back without its encryption (every string and stream decrypted, object streams unpacked, a fresh xref table); it reads back with identical text and letter positions.
-- **Geometry first.** Letters carry their baseline start and end, advance width, glyph box, size and
-  orientation. Words are grouped by nearest neighbour, so kerning, justified text and letters drawn
-  out of order still come out as words.
-- **Parallel.** `Document` is `Send + Sync`; read pages on as many threads as you like.
+No native libraries and no `unsafe`, so `cargo add pdftext` is the whole setup.
 
 ```rust
 let bytes = std::fs::read("statement.pdf")?;
-let document = pdfglyph::Document::open_with_passwords(bytes, &["secret"])?;
+let document = pdftext::Document::open(bytes)?;
+
 for page in document.pages() {
     let content = page.content();
+
+    // The text, line by line, the way you'd read it
     for line in content.lines() {
         println!("{}", line.text);
     }
+
+    // Every letter, with its position, size and font box
+    for letter in &content.letters {
+        println!("{:?} at {:?}", letter.text, letter.bbox);
+    }
+
+    // The table borders drawn on the page
     for rule in content.rules(8.0, 2.5) {
         println!("rule {:?}", rule.bbox);
     }
 }
+# Ok::<(), pdftext::Error>(())
 ```
+
+## What you get
+
+- **Letters with geometry.** Each letter comes with its baseline start and end, advance width, glyph
+  box, point size and orientation.
+- **Words and lines.** Letters are grouped into words by nearest neighbour, so kerning, justified
+  text and letters drawn out of order still come out as proper words. This is a port of PdfPig's
+  word extractor, so if you've used that you'll get the same words.
+- **Ruling lines.** The lines and boxes drawn on the page, which is usually how you find a table's
+  columns.
+- **Password-protected files.** RC4 (40 to 128 bit), AES-128 and AES-256, with the user or the owner
+  password. `Document::open_with_passwords` tries each one you give it.
+- **Unlock a file.** `Document::save_decrypted` writes a copy with the encryption taken off. It
+  reads back with the same text and the same letter positions.
+- **Broken files still open.** If the cross-reference table is broken it's rebuilt by scanning, the
+  same way PDF viewers do it, and a damaged stream gives you whatever decoded before the damage.
+- **Threads.** `Document` is `Send + Sync`, so read pages on as many threads as you want.
+- **Same result everywhere.** It never reads system fonts or runs font programs, so a file reads the
+  same on Windows, Linux and macOS.
 
 ## What it reads
 
 | | |
 | --- | --- |
 | Structure | xref tables and streams, hybrid files, incremental updates, object streams, recovery by scanning |
-| Filters | Flate, LZW, ASCII85, ASCIIHex, RunLength, PNG/TIFF predictors (image codecs are left encoded) |
-| Fonts | Type 1, TrueType, Type 3, Type 0/CID; encodings with differences; ToUnicode and embedded CMaps; the Core 14 metrics, and a viewer's substitution for fonts that are neither embedded nor measured |
-| Content | the full text state, form XObjects, paths (for ruling lines), inline and XObject images (counted) |
+| Filters | Flate, LZW, ASCII85, ASCIIHex, RunLength, PNG/TIFF predictors |
+| Fonts | Type 1, TrueType, Type 3, Type 0/CID, encodings with differences, ToUnicode and embedded CMaps, the standard 14 fonts' metrics |
+| Content | the full text state, form XObjects, paths (for ruling lines), images (counted, not decoded) |
 
-Widths, encodings and CMaps place every glyph. Glyph boxes, which decide how tall a word is and so
-which line it joins, are measured the way PdfPig measures them: from an embedded TrueType program's
-`glyf` table (an empty glyph is as wide as its advance), from a Type 3 glyph's `d1`, from the Core 14
-metrics (a glyph with no ink stands one em tall), else from the font descriptor. Outlines are never
-interpreted, and no system fonts are read, so a file reads the same on every machine.
+Glyph boxes, which decide how tall a word is and so which line it joins, are measured the same way
+PdfPig does it: from the TrueType `glyf` table if the font is embedded, from a Type 3 glyph's `d1`,
+from the standard 14 metrics, otherwise from the font descriptor.
 
-## Examples
+## What it doesn't do (yet)
+
+- No OCR. A scanned PDF is just pictures, so there's no text to pull out.
+- Images are counted but not decoded.
+- No rendering to pixels, and no writing PDFs (apart from the decrypted copy).
+
+## Try it
 
 ```sh
 cargo run --release --example text -- file.pdf [password…]
@@ -56,7 +82,6 @@ cargo run --release --example unlock_check -- folder [--passwords-json file] [pa
 
 ## Licence
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. The Adobe
-Core 14 font metrics in `data/afm` are distributed under Adobe's terms in
-[`data/afm/MustRead.html`](data/afm/MustRead.html); the glyph lists in `data/glyphlist` under the
-licences in their headers.
+MIT or Apache-2.0, whichever you prefer. The Adobe font metrics in `data/afm` come with Adobe's
+terms in [`data/afm/MustRead.html`](data/afm/MustRead.html), and the glyph lists in `data/glyphlist`
+with the licences in their headers.

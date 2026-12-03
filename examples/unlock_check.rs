@@ -3,7 +3,7 @@
 //!
 //! Every PDF is opened (with the passwords), saved decrypted, opened again with no password, and the
 //! two compared page by page: text, every letter and its position, paths and images. Prints counts.
-use pdfglyph::Document;
+use pdftext::Document;
 
 fn fingerprint(doc: &Document) -> Vec<String> {
     doc.pages()
