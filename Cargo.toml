@@ -1,6 +1,6 @@
 [package]
 name = "pdftext"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.88"
 description = "Extract text from PDFs in pure Rust, with the position of every letter, the words and lines they form, and the table lines drawn on the page. Reads encrypted PDFs too."

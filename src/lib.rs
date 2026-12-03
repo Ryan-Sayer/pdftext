@@ -1,6 +1,6 @@
 //! # pdftext
 //!
-//! Fast, pure-Rust PDF text extraction that keeps the geometry: every letter with where it sits, the
+//! Pure-Rust PDF text extraction that keeps the geometry: every letter with where it sits, the
 //! words and lines they form, and the ruling lines drawn on the page. Built for reading tables out of
 //! generated reports (statements, invoices, bordereaux), where *where* a figure is matters as much as
 //! what it says.
