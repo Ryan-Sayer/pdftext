@@ -1,0 +1,28 @@
+[package]
+name = "pdftext-ocr"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.94"
+description = "Read scanned and outlined PDF pages with OCR, in pure Rust: renders the page with pdftext and recognises the words with ocrs, giving each word's box in page coordinates."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Ryan-Sayer/pdftext"
+readme = "README.md"
+keywords = ["pdf", "ocr", "scanned", "text", "extract"]
+categories = ["text-processing", "computer-vision"]
+
+[dependencies]
+pdftext = { path = "..", version = "0.3.0" }
+ocrs = { version = "0.14.0", default-features = false, features = ["onnx"] }
+rten = { version = "0.28.0", default-features = false, features = ["onnx_format"] }
+rten-imageproc = "0.28.0"
+rten-tensor = "0.28.0"
+tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
+zune-jpeg = "0.4.21"
+thiserror = "2.0.21"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
