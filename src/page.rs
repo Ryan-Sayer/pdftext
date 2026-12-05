@@ -9,6 +9,7 @@ use crate::font::{Font, Glyph};
 use crate::geometry::{Matrix, Point, Rect};
 use crate::layout::{self, Line, Word};
 use crate::lexer::{Lexer, Token};
+use crate::marks::{Colour, ColourSpace, Image, ImageEncoding, ImageMark, Mark, Paint, PathMark, PathSegment};
 use crate::object::{Dictionary, Object};
 
 /// Form XObjects nested deeper than this are a loop.
@@ -168,10 +169,23 @@ impl<'d> Page<'d> {
     pub fn content(&self) -> PageContent {
         let resources =
             self.inherited.resources.as_ref().map(|r| self.doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
-        let mut interpreter = Interpreter { doc: self.doc, out: PageContent::default(), fonts: HashMap::new(), sequence: 0 };
+        let mut interpreter = Interpreter { doc: self.doc, out: PageContent::default(), fonts: HashMap::new(), sequence: 0, marks: None };
         let bytes = self.content_bytes();
         interpreter.run(&bytes, &resources, Matrix::IDENTITY, 0);
         interpreter.out
+    }
+
+    /// Everything the page paints apart from text, in painting order: paths with their curves and
+    /// colours, and images with their samples and where they sit. Enough to draw the page as a
+    /// picture, for instance to read a scanned or outlined page with OCR. Clipping is not applied.
+    pub fn marks(&self) -> Vec<Mark> {
+        let resources =
+            self.inherited.resources.as_ref().map(|r| self.doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
+        let mut interpreter =
+            Interpreter { doc: self.doc, out: PageContent::default(), fonts: HashMap::new(), sequence: 0, marks: Some(Vec::new()) };
+        let bytes = self.content_bytes();
+        interpreter.run(&bytes, &resources, Matrix::IDENTITY, 0);
+        interpreter.marks.unwrap_or_default()
     }
 }
 
@@ -195,6 +209,9 @@ struct TextState {
 struct State {
     ctm: Matrix,
     text: TextState,
+    fill: Colour,
+    stroke: Colour,
+    line_width: f64,
 }
 
 struct Interpreter<'d> {
@@ -203,6 +220,8 @@ struct Interpreter<'d> {
     /// Fonts by their dictionary's identity, shared by every form on the page.
     fonts: HashMap<FontKey, Arc<Font>>,
     sequence: usize,
+    /// Set when painting is being recorded ([`Page::marks`]); text extraction leaves it off.
+    marks: Option<Vec<Mark>>,
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -232,7 +251,13 @@ impl Interpreter<'_> {
         let mut state = State {
             ctm: base,
             text: TextState { char_spacing: 0.0, word_spacing: 0.0, horizontal_scale: 1.0, leading: 0.0, font: None, size: 0.0, rise: 0.0 },
+            fill: Colour::BLACK,
+            stroke: Colour::BLACK,
+            line_width: 1.0,
         };
+        let recording = self.marks.is_some();
+        let mut segments: Vec<PathSegment> = Vec::new();
+        let mut point = Point::new(0.0, 0.0);
         let mut stack: Vec<State> = Vec::new();
         let mut tm = Matrix::IDENTITY;
         let mut tlm = Matrix::IDENTITY;
@@ -365,24 +390,47 @@ impl Interpreter<'_> {
                         subpaths.push(std::mem::take(&mut current));
                     }
                     current.clear();
-                    current.push(state.ctm.apply(Point::new(num(last(2)), num(last(2) + 1))));
+                    point = state.ctm.apply(Point::new(num(last(2)), num(last(2) + 1)));
+                    current.push(point);
+                    if recording {
+                        segments.push(PathSegment::MoveTo(point));
+                    }
                 }
-                b"l" if n >= 2 => current.push(state.ctm.apply(Point::new(num(last(2)), num(last(2) + 1)))),
+                b"l" if n >= 2 => {
+                    point = state.ctm.apply(Point::new(num(last(2)), num(last(2) + 1)));
+                    current.push(point);
+                    if recording {
+                        segments.push(PathSegment::LineTo(point));
+                    }
+                }
                 b"c" if n >= 6 => {
                     let i = last(6);
-                    for k in 0..3 {
-                        current.push(state.ctm.apply(Point::new(num(i + 2 * k), num(i + 2 * k + 1))));
+                    let p: Vec<Point> = (0..3).map(|k| state.ctm.apply(Point::new(num(i + 2 * k), num(i + 2 * k + 1)))).collect();
+                    current.extend_from_slice(&p);
+                    if recording {
+                        segments.push(PathSegment::CurveTo(p[0], p[1], p[2]));
                     }
+                    point = p[2];
                 }
                 b"v" | b"y" if n >= 4 => {
                     let i = last(4);
-                    for k in 0..2 {
-                        current.push(state.ctm.apply(Point::new(num(i + 2 * k), num(i + 2 * k + 1))));
+                    let a = state.ctm.apply(Point::new(num(i), num(i + 1)));
+                    let b = state.ctm.apply(Point::new(num(i + 2), num(i + 3)));
+                    current.push(a);
+                    current.push(b);
+                    if recording {
+                        // `v`: the first control point is the current point; `y`: the second is the end.
+                        segments.push(if op == b"v" { PathSegment::CurveTo(point, a, b) } else { PathSegment::CurveTo(a, b, b) });
                     }
+                    point = b;
                 }
                 b"h" => {
                     if let Some(first) = current.first().copied() {
                         current.push(first);
+                        point = first;
+                    }
+                    if recording {
+                        segments.push(PathSegment::Close);
                     }
                 }
                 b"re" if n >= 4 => {
@@ -392,18 +440,44 @@ impl Interpreter<'_> {
                         subpaths.push(std::mem::take(&mut current));
                     }
                     current.clear();
-                    subpaths.push(
-                        [(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)]
-                            .iter()
-                            .map(|(a, b)| state.ctm.apply(Point::new(*a, *b)))
-                            .collect(),
-                    );
+                    let corners: Vec<Point> = [(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)]
+                        .iter()
+                        .map(|(a, b)| state.ctm.apply(Point::new(*a, *b)))
+                        .collect();
+                    if recording {
+                        segments.push(PathSegment::MoveTo(corners[0]));
+                        segments.extend(corners[1..4].iter().map(|p| PathSegment::LineTo(*p)));
+                        segments.push(PathSegment::Close);
+                    }
+                    point = corners[0];
+                    subpaths.push(corners);
                 }
                 b"S" | b"s" | b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" => {
                     if current.len() > 1 {
                         subpaths.push(std::mem::take(&mut current));
                     }
                     current.clear();
+                    if let Some(marks) = self.marks.as_mut() {
+                        if matches!(op, b"s" | b"b" | b"b*") {
+                            segments.push(PathSegment::Close);
+                        }
+                        let paint = match op {
+                            b"S" | b"s" => Paint::Stroke,
+                            b"f" | b"F" => Paint::Fill { even_odd: false },
+                            b"f*" => Paint::Fill { even_odd: true },
+                            b"B" | b"b" => Paint::FillStroke { even_odd: false },
+                            _ => Paint::FillStroke { even_odd: true },
+                        };
+                        let [a, b, c, d, _, _] = state.ctm.0;
+                        let scale = (a * d - b * c).abs().sqrt();
+                        marks.push(Mark::Path(PathMark {
+                            segments: std::mem::take(&mut segments),
+                            paint,
+                            fill: state.fill,
+                            stroke: state.stroke,
+                            line_width: state.line_width * scale,
+                        }));
+                    }
                     for path in subpaths.drain(..) {
                         if self.out.paths.len() < MAX_RULES * 4
                             && let Some(r) = Rect::bounding(&path)
@@ -415,7 +489,14 @@ impl Interpreter<'_> {
                 b"n" => {
                     current.clear();
                     subpaths.clear();
+                    segments.clear();
                 }
+                // Colours and line width, only needed when painting is recorded.
+                b"w" if n >= 1 => state.line_width = num(last(1)),
+                b"g" | b"rg" | b"k" | b"sc" | b"scn" if recording => state.fill = colour_operands(&operands),
+                b"G" | b"RG" | b"K" | b"SC" | b"SCN" if recording => state.stroke = colour_operands(&operands),
+                b"cs" => state.fill = Colour::BLACK,
+                b"CS" => state.stroke = Colour::BLACK,
                 b"Do" if n >= 1 => {
                     if let Some(name) = operands[last(1)].as_name() {
                         let name = name.to_vec();
@@ -423,27 +504,41 @@ impl Interpreter<'_> {
                     }
                 }
                 b"BI" => {
-                    // Inline image: skip to EI. The dictionary is small; the data is binary.
-                    let mut width = 0;
-                    let mut height = 0;
+                    // Inline image: the dictionary is small; the data is binary, up to EI.
+                    let mut dict = Dictionary::default();
                     let mut key: Option<Vec<u8>> = None;
                     while let Some(t) = lexer.next_token() {
-                        match t {
+                        let value = match t {
                             Token::Keyword(b"ID") => break,
-                            Token::Object(Object::Name(n)) if key.is_none() => key = Some(n.as_bytes().to_vec()),
-                            Token::Object(v) => {
-                                match key.as_deref() {
-                                    Some(b"W" | b"Width") => width = v.as_i64().unwrap_or(0),
-                                    Some(b"H" | b"Height") => height = v.as_i64().unwrap_or(0),
-                                    _ => {}
-                                }
-                                key = None;
+                            Token::Object(Object::Name(n)) if key.is_none() => {
+                                key = Some(n.as_bytes().to_vec());
+                                continue;
                             }
-                            _ => key = None,
+                            Token::Object(v) => Some(v),
+                            Token::ArrayStart | Token::DictStart => {
+                                lexer.pos -= if matches!(t, Token::ArrayStart) { 1 } else { 2 };
+                                lexer.parse_object()
+                            }
+                            _ => None,
+                        };
+                        if let (Some(k), Some(v)) = (key.take(), value) {
+                            dict.set(inline_key(&k), v);
                         }
                     }
+                    let start = (lexer.pos + 1).min(lexer.data.len());
                     skip_inline_image(&mut lexer);
-                    self.out.images.push((width.max(0) as u32, height.max(0) as u32));
+                    let end = lexer.pos.saturating_sub(3).max(start);
+                    let width = dict.get(b"Width").and_then(Object::as_i64).unwrap_or(0).max(0) as u32;
+                    let height = dict.get(b"Height").and_then(Object::as_i64).unwrap_or(0).max(0) as u32;
+                    self.out.images.push((width, height));
+                    if recording {
+                        let raw = lexer.data[start..end].to_vec();
+                        let data = crate::filters::decode(&raw, &dict, &|o| self.doc.resolve(o));
+                        let image = self.image(&dict, data, resources, &state);
+                        if let Some(marks) = self.marks.as_mut() {
+                            marks.push(Mark::Image(ImageMark { matrix: state.ctm, image }));
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -500,6 +595,13 @@ impl Interpreter<'_> {
                 let w = self.doc.dict_get(&stream.dict, b"Width").as_i64().unwrap_or(0).max(0) as u32;
                 let h = self.doc.dict_get(&stream.dict, b"Height").as_i64().unwrap_or(0).max(0) as u32;
                 self.out.images.push((w, h));
+                if self.marks.is_some() {
+                    let data = self.doc.decode_stream(&stream);
+                    let image = self.image(&stream.dict, data, resources, state);
+                    if let Some(marks) = self.marks.as_mut() {
+                        marks.push(Mark::Image(ImageMark { matrix: state.ctm, image }));
+                    }
+                }
             }
             Some(b"Form") if depth < MAX_FORM_DEPTH => {
                 let matrix = match self.doc.dict_get(&stream.dict, b"Matrix") {
@@ -518,6 +620,120 @@ impl Interpreter<'_> {
             }
             _ => {}
         }
+    }
+}
+
+impl Interpreter<'_> {
+    /// An image's description, its samples already through every general filter.
+    fn image(&self, dict: &Dictionary, data: Vec<u8>, resources: &Dictionary, state: &State) -> Image {
+        let get = |key: &[u8]| self.doc.dict_get(dict, key);
+        let is_mask = get(b"ImageMask").as_bool().unwrap_or(false);
+        let filters: Vec<Vec<u8>> = match get(b"Filter") {
+            Object::Name(n) => vec![n.as_bytes().to_vec()],
+            Object::Array(a) => a.iter().filter_map(|o| self.doc.resolve(o).as_name().map(<[u8]>::to_vec)).collect(),
+            _ => Vec::new(),
+        };
+        let codec_index = filters
+            .iter()
+            .position(|f| matches!(f.as_slice(), b"DCTDecode" | b"DCT" | b"JPXDecode" | b"CCITTFaxDecode" | b"CCF" | b"JBIG2Decode"));
+        let encoding = match codec_index.map(|i| filters[i].as_slice()) {
+            Some(b"DCTDecode" | b"DCT") => ImageEncoding::Jpeg,
+            Some(b"JPXDecode") => ImageEncoding::Jpeg2000,
+            Some(b"CCITTFaxDecode" | b"CCF") => ImageEncoding::Ccitt,
+            Some(b"JBIG2Decode") => ImageEncoding::Jbig2,
+            _ => ImageEncoding::Raw,
+        };
+        let decode_parms = codec_index.and_then(|i| match get(b"DecodeParms") {
+            Object::Dictionary(d) => Some(d),
+            Object::Array(a) => a.get(i).and_then(|o| self.doc.resolve(o).as_dict().cloned()),
+            _ => None,
+        });
+        let decode = get(b"Decode").as_array().map(|a| a.iter().filter_map(Object::as_f64).collect());
+        let colour_space = if is_mask { ColourSpace::Grey } else { self.colour_space(&get(b"ColorSpace"), resources, 0) };
+        Image {
+            width: get(b"Width").as_i64().unwrap_or(0).max(0) as u32,
+            height: get(b"Height").as_i64().unwrap_or(0).max(0) as u32,
+            bits_per_component: if is_mask { 1 } else { get(b"BitsPerComponent").as_i64().unwrap_or(8).clamp(1, 16) as u32 },
+            colour_space,
+            is_mask,
+            mask_colour: state.fill,
+            decode,
+            encoding,
+            decode_parms,
+            data,
+        }
+    }
+
+    fn colour_space(&self, object: &Object, resources: &Dictionary, depth: usize) -> ColourSpace {
+        if depth > 4 {
+            return ColourSpace::Other(1);
+        }
+        match self.doc.resolve(object) {
+            Object::Name(name) => match name.as_bytes() {
+                b"DeviceGray" | b"G" | b"CalGray" => ColourSpace::Grey,
+                b"DeviceRGB" | b"RGB" | b"CalRGB" => ColourSpace::Rgb,
+                b"DeviceCMYK" | b"CMYK" => ColourSpace::Cmyk,
+                other => match self.doc.dict_get(resources, b"ColorSpace").as_dict().and_then(|d| d.get(other)) {
+                    Some(named) => self.colour_space(&named.clone(), resources, depth + 1),
+                    None => ColourSpace::Other(1),
+                },
+            },
+            Object::Array(items) => {
+                let family = items.first().and_then(Object::as_name).unwrap_or_default();
+                match family {
+                    b"ICCBased" => {
+                        let n = items.get(1).map(|o| self.doc.resolve(o)).and_then(|o| o.as_stream().map(|s| s.dict.clone()));
+                        match n.and_then(|d| self.doc.dict_get(&d, b"N").as_i64()) {
+                            Some(1) => ColourSpace::Grey,
+                            Some(4) => ColourSpace::Cmyk,
+                            _ => ColourSpace::Rgb,
+                        }
+                    }
+                    b"CalGray" => ColourSpace::Grey,
+                    b"CalRGB" => ColourSpace::Rgb,
+                    b"Indexed" | b"I" if items.len() >= 4 => {
+                        let base = self.colour_space(&items[1], resources, depth + 1);
+                        let lookup = match self.doc.resolve(&items[3]) {
+                            Object::String(s) => s,
+                            Object::Stream(s) => self.doc.decode_stream(&s),
+                            _ => Vec::new(),
+                        };
+                        let k = base.components().max(1);
+                        let palette = lookup
+                            .chunks_exact(k)
+                            .map(|c| Colour::from_components(&c.iter().map(|v| f32::from(*v) / 255.0).collect::<Vec<_>>()))
+                            .collect();
+                        ColourSpace::Indexed(palette)
+                    }
+                    b"DeviceN" => ColourSpace::Other(items.get(1).and_then(Object::as_array).map_or(1, <[Object]>::len)),
+                    b"Lab" => ColourSpace::Other(3),
+                    _ => ColourSpace::Other(1),
+                }
+            }
+            _ => ColourSpace::Grey,
+        }
+    }
+}
+
+/// A colour from `g`, `rg`, `k` or `sc`'s numbers (a pattern name, if any, is ignored).
+fn colour_operands(operands: &[Object]) -> Colour {
+    let values: Vec<f32> = operands.iter().filter_map(Object::as_f64).map(|v| v as f32).collect();
+    Colour::from_components(&values)
+}
+
+/// An inline image's abbreviated key, spelled out (§8.9.7).
+fn inline_key(key: &[u8]) -> &[u8] {
+    match key {
+        b"BPC" => b"BitsPerComponent",
+        b"CS" => b"ColorSpace",
+        b"D" => b"Decode",
+        b"DP" => b"DecodeParms",
+        b"F" => b"Filter",
+        b"H" => b"Height",
+        b"IM" => b"ImageMask",
+        b"I" => b"Interpolate",
+        b"W" => b"Width",
+        other => other,
     }
 }
 

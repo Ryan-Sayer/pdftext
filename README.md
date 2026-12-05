@@ -51,6 +51,9 @@ for page in document.pages() {
   reads back with the same text and the same letter positions.
 - **Broken files still open.** If the cross-reference table is broken it's rebuilt by scanning, the
   same way PDF viewers do it, and a damaged stream gives you whatever decoded before the damage.
+- **What the page paints.** `Page::marks` lists every path (with its curves, colours and line width)
+  and every image (with its samples and where it sits), in page coordinates. Enough to draw the page
+  yourself, which is what [`pdftext-ocr`](ocr) does.
 - **Threads.** `Document` is `Send + Sync`, so read pages on as many threads as you want.
 - **Same result everywhere.** It never reads system fonts or runs font programs, so a file reads the
   same on Windows, Linux and macOS.
@@ -62,7 +65,7 @@ for page in document.pages() {
 | Structure | xref tables and streams, hybrid files, incremental updates, object streams, recovery by scanning |
 | Filters | Flate, LZW, ASCII85, ASCIIHex, RunLength, PNG/TIFF predictors |
 | Fonts | Type 1, TrueType, Type 3, Type 0/CID, encodings with differences, ToUnicode and embedded CMaps, the standard 14 fonts' metrics |
-| Content | the full text state, form XObjects, paths (for ruling lines), images (counted, not decoded) |
+| Content | the full text state, form XObjects, paths and their colours, images and inline images (samples handed out; JPEG, JPEG 2000, CCITT and JBIG2 left encoded) |
 
 Glyph boxes, which decide how tall a word is and so which line it joins, are measured the same way
 PdfPig does it: from the TrueType `glyf` table if the font is embedded, from a Type 3 glyph's `d1`,
@@ -70,9 +73,10 @@ from the standard 14 metrics, otherwise from the font descriptor.
 
 ## What it doesn't do (yet)
 
-- No OCR. A scanned PDF is just pictures, so there's no text to pull out.
-- Images are counted but not decoded.
-- No rendering to pixels, and no writing PDFs (apart from the decrypted copy).
+- No OCR in this crate. A scanned PDF is just pictures, so there's no text to pull out; that's what
+  [`pdftext-ocr`](ocr) is for, kept separate because it needs a neural network and its model files.
+- Image codecs (JPEG and friends) aren't decoded here, and there's no rendering to pixels.
+- No writing PDFs (apart from the decrypted copy).
 
 ## Try it
 
