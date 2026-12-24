@@ -201,7 +201,7 @@ fn collect_until(l: &mut Lexer, end: &[u8]) -> Vec<Object> {
         l.skip_whitespace();
         match l.peek_byte() {
             None => break,
-            Some(b'e') if l.data[l.pos..].starts_with(end) => {
+            Some(b'e') if l.rest().starts_with(end) => {
                 l.pos += end.len();
                 break;
             }

@@ -49,6 +49,11 @@ impl<'a> Lexer<'a> {
         self.data.get(self.pos).copied()
     }
 
+    /// What is left to read; nothing once the cursor is past the end.
+    pub fn rest(&self) -> &'a [u8] {
+        self.data.get(self.pos..).unwrap_or_default()
+    }
+
     pub fn skip_whitespace(&mut self) {
         while let Some(b) = self.peek_byte() {
             if is_whitespace(b) {
@@ -69,6 +74,13 @@ impl<'a> Lexer<'a> {
     /// The next token, or `None` at the end.
     pub fn next_token(&mut self) -> Option<Token<'a>> {
         self.skip_whitespace();
+        // Stray delimiters; skip them rather than stop. A loop, since a damaged file can hold millions in a row.
+        while matches!(self.peek_byte(), Some(b')' | b'{' | b'}'))
+            || (self.peek_byte() == Some(b'>') && self.data.get(self.pos + 1) != Some(&b'>'))
+        {
+            self.pos += 1;
+            self.skip_whitespace();
+        }
         let b = self.peek_byte()?;
         Some(match b {
             b'[' => {
@@ -83,7 +95,7 @@ impl<'a> Lexer<'a> {
                 self.pos += 2;
                 Token::DictStart
             }
-            b'>' if self.data.get(self.pos + 1) == Some(&b'>') => {
+            b'>' => {
                 self.pos += 2;
                 Token::DictEnd
             }
@@ -91,11 +103,6 @@ impl<'a> Lexer<'a> {
             b'(' => Token::Object(Object::String(self.literal_string())),
             b'/' => Token::Object(Object::Name(self.name())),
             b'+' | b'-' | b'.' | b'0'..=b'9' => self.number(),
-            b')' | b'>' | b'{' | b'}' => {
-                // Stray delimiters; skip them rather than stop.
-                self.pos += 1;
-                return self.next_token();
-            }
             _ => {
                 let start = self.pos;
                 while self.peek_byte().is_some_and(is_regular) {
@@ -366,7 +373,7 @@ pub(crate) fn parse_indirect(data: &[u8], pos: usize, length: &dyn Fn(&Object) -
     let object = lexer.parse_object().unwrap_or(Object::Null);
 
     lexer.skip_whitespace();
-    let is_stream = lexer.data[lexer.pos..].starts_with(b"stream");
+    let is_stream = lexer.rest().starts_with(b"stream");
     let Object::Dictionary(dict) = object else {
         return Some((id, object));
     };
@@ -384,7 +391,7 @@ pub(crate) fn parse_indirect(data: &[u8], pos: usize, length: &dyn Fn(&Object) -
 
     let declared = dict.get(b"Length").and_then(length).filter(|l| *l >= 0).map(|l| l as usize);
     let raw = match declared {
-        Some(len) if start + len <= data.len() && ends_cleanly(data, start + len) => data[start..start + len].to_vec(),
+        Some(len) if len <= data.len() - start && ends_cleanly(data, start + len) => data[start..start + len].to_vec(),
         _ => {
             let end = find(data, start, b"endstream").unwrap_or(data.len());
             let mut end_trim = end;

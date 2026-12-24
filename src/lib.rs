@@ -26,6 +26,7 @@
 mod cmap;
 mod crypt;
 mod document;
+mod edit;
 mod encoding;
 mod error;
 mod filters;
@@ -41,6 +42,7 @@ mod truetype;
 mod unlock;
 
 pub use document::Document;
+pub use edit::{Stamp, merge};
 pub use error::{Error, Result};
 pub use geometry::{Matrix, Point, Rect};
 pub use layout::{Line, Word, lines, words};

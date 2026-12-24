@@ -10,10 +10,15 @@ use crate::geometry::{Matrix, Point, Rect};
 use crate::layout::{self, Line, Word};
 use crate::lexer::{Lexer, Token};
 use crate::marks::{Colour, ColourSpace, Image, ImageEncoding, ImageMark, Mark, Paint, PathMark, PathSegment};
-use crate::object::{Dictionary, Object};
+use crate::object::{Dictionary, Object, ObjectId};
 
 /// Form XObjects nested deeper than this are a loop.
 const MAX_FORM_DEPTH: usize = 12;
+/// Forms drawn from inside other forms on one page. They multiply: twelve levels of ten is a million million.
+const MAX_NESTED_FORMS: usize = 50_000;
+/// Letters and saved graphics states kept for one page: far past any real one, short of filling the memory.
+const MAX_LETTERS: usize = 2_000_000;
+const MAX_SAVED_STATES: usize = 100_000;
 /// A page with more marks than this is a picture traced in vectors, not a table.
 const MAX_RULES: usize = 4000;
 
@@ -117,8 +122,10 @@ pub struct Page<'d> {
     doc: &'d Document,
     /// One-based page number.
     pub number: usize,
-    dict: Dictionary,
-    inherited: Inherited,
+    /// The object the page is, when it is one of its own.
+    pub(crate) id: Option<ObjectId>,
+    pub(crate) dict: Dictionary,
+    pub(crate) inherited: Inherited,
 }
 
 impl std::fmt::Debug for Page<'_> {
@@ -128,8 +135,8 @@ impl std::fmt::Debug for Page<'_> {
 }
 
 impl<'d> Page<'d> {
-    pub(crate) fn new(doc: &'d Document, number: usize, dict: Dictionary, inherited: Inherited) -> Self {
-        Self { doc, number, dict, inherited }
+    pub(crate) fn new(doc: &'d Document, id: Option<ObjectId>, number: usize, dict: Dictionary, inherited: Inherited) -> Self {
+        Self { doc, id, number, dict, inherited }
     }
 
     /// The media box: the page's full extent.
@@ -154,6 +161,9 @@ impl<'d> Page<'d> {
             Object::Stream(s) => out = self.doc.decode_stream(&s),
             Object::Array(parts) => {
                 for part in parts {
+                    if out.len() > crate::filters::MAX_DECODED {
+                        break;
+                    }
                     if let Object::Stream(s) = self.doc.resolve(&part) {
                         out.extend_from_slice(&self.doc.decode_stream(&s));
                         out.push(b'\n');
@@ -169,7 +179,8 @@ impl<'d> Page<'d> {
     pub fn content(&self) -> PageContent {
         let resources =
             self.inherited.resources.as_ref().map(|r| self.doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
-        let mut interpreter = Interpreter { doc: self.doc, out: PageContent::default(), fonts: HashMap::new(), sequence: 0, marks: None };
+        let mut interpreter =
+            Interpreter { doc: self.doc, out: PageContent::default(), fonts: HashMap::new(), sequence: 0, nested_forms: 0, marks: None };
         let bytes = self.content_bytes();
         interpreter.run(&bytes, &resources, Matrix::IDENTITY, 0);
         interpreter.out
@@ -181,8 +192,14 @@ impl<'d> Page<'d> {
     pub fn marks(&self) -> Vec<Mark> {
         let resources =
             self.inherited.resources.as_ref().map(|r| self.doc.resolve(r)).and_then(|r| r.as_dict().cloned()).unwrap_or_default();
-        let mut interpreter =
-            Interpreter { doc: self.doc, out: PageContent::default(), fonts: HashMap::new(), sequence: 0, marks: Some(Vec::new()) };
+        let mut interpreter = Interpreter {
+            doc: self.doc,
+            out: PageContent::default(),
+            fonts: HashMap::new(),
+            sequence: 0,
+            nested_forms: 0,
+            marks: Some(Vec::new()),
+        };
         let bytes = self.content_bytes();
         interpreter.run(&bytes, &resources, Matrix::IDENTITY, 0);
         interpreter.marks.unwrap_or_default()
@@ -220,13 +237,15 @@ struct Interpreter<'d> {
     /// Fonts by their dictionary's identity, shared by every form on the page.
     fonts: HashMap<FontKey, Arc<Font>>,
     sequence: usize,
+    /// Forms drawn from inside forms so far, against [`MAX_NESTED_FORMS`].
+    nested_forms: usize,
     /// Set when painting is being recorded ([`Page::marks`]); text extraction leaves it off.
     marks: Option<Vec<Mark>>,
 }
 
 #[derive(Hash, PartialEq, Eq)]
 enum FontKey {
-    Ref(crate::object::ObjectId),
+    Ref(ObjectId),
     Inline(Vec<u8>, usize),
 }
 
@@ -295,7 +314,7 @@ impl Interpreter<'_> {
             let last = |k: usize| if n >= k { n - k } else { usize::MAX };
 
             match op {
-                b"q" => stack.push(state.clone()),
+                b"q" if stack.len() < MAX_SAVED_STATES => stack.push(state.clone()),
                 b"Q" => {
                     if let Some(s) = stack.pop() {
                         state = s;
@@ -552,6 +571,9 @@ impl Interpreter<'_> {
         glyphs.clear();
         font.decode(bytes, glyphs);
         for glyph in glyphs.iter() {
+            if self.out.letters.len() >= MAX_LETTERS {
+                return;
+            }
             let trm = Matrix([text.size * text.horizontal_scale, 0.0, 0.0, text.size, 0.0, text.rise]).multiply(tm).multiply(&state.ctm);
             let start = trm.apply(Point::new(0.0, 0.0));
             let end = trm.apply(Point::new(glyph.advance, 0.0));
@@ -603,7 +625,8 @@ impl Interpreter<'_> {
                     }
                 }
             }
-            Some(b"Form") if depth < MAX_FORM_DEPTH => {
+            Some(b"Form") if depth < MAX_FORM_DEPTH && self.nested_forms < MAX_NESTED_FORMS => {
+                self.nested_forms += usize::from(depth > 0);
                 let matrix = match self.doc.dict_get(&stream.dict, b"Matrix") {
                     Object::Array(m) if m.len() == 6 => {
                         let v: Vec<f64> = m.iter().map(|o| o.as_f64().unwrap_or(0.0)).collect();

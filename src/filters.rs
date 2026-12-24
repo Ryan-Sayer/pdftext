@@ -148,7 +148,10 @@ fn lzw(data: &[u8], early: bool) -> Vec<u8> {
                 return out;
             };
             out.extend_from_slice(&entry);
-            if let Some(p) = previous {
+            // Codes are at most twelve bits, so nothing past 4096 entries can ever be named.
+            if let Some(p) = previous
+                && table.len() < 4096
+            {
                 let mut next = p;
                 next.push(entry[0]);
                 table.push(next);
@@ -222,7 +225,7 @@ fn ascii85(data: &[u8]) -> Vec<u8> {
 fn run_length(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut i = 0;
-    while i < data.len() {
+    while i < data.len() && out.len() <= MAX_DECODED {
         let length = data[i];
         i += 1;
         match length {

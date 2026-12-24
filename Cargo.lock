@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "pdftext"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "aes",
  "md-5",

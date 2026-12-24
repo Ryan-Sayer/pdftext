@@ -170,11 +170,12 @@ fn subtable_lookup(data: &[u8], at: usize, code: u32) -> Option<u16> {
             (code >= first && code < first + count).then(|| u16_at(data, at + 10 + (code - first) as usize * 2))?
         }
         12 => {
-            let groups = u32_at(data, at + 12)? as usize;
+            // The count is the file's word; the table can't hold more groups than fit in the font.
+            let groups = (u32_at(data, at + 12)? as usize).min(data.len() / 12);
             (0..groups).find_map(|i| {
                 let g = at + 16 + i * 12;
                 let (start, end, glyph) = (u32_at(data, g)?, u32_at(data, g + 4)?, u32_at(data, g + 8)?);
-                (start..=end).contains(&code).then(|| u16::try_from(glyph + (code - start)).ok())?
+                (start..=end).contains(&code).then(|| glyph.checked_add(code - start).and_then(|g| u16::try_from(g).ok()))?
             })
         }
         _ => None,

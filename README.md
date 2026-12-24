@@ -49,8 +49,11 @@ for page in document.pages() {
   password. `Document::open_with_passwords` tries each one you give it.
 - **Unlock a file.** `Document::save_decrypted` writes a copy with the encryption taken off. It
   reads back with the same text and the same letter positions.
+- **Join and stamp files.** `merge` puts several documents into one, and `Document::stamp` writes a line
+  of text on every page (a reference, a footer) and leaves the rest of the file as it was.
 - **Broken files still open.** If the cross-reference table is broken it's rebuilt by scanning, the
-  same way PDF viewers do it, and a damaged stream gives you whatever decoded before the damage.
+  same way PDF viewers do it, and a damaged stream gives you whatever decoded before the damage. Files
+  made to hang or fill up a reader (loops, endless nesting, huge counts) are read as far as is sane.
 - **What the page paints.** `Page::marks` lists every path (with its curves, colours and line width)
   and every image (with its samples and where it sits), in page coordinates. Enough to draw the page
   yourself, which is what [`pdftext-ocr`](ocr) does.
@@ -76,7 +79,7 @@ from the standard 14 metrics, otherwise from the font descriptor.
 - No OCR in this crate. A scanned PDF is just pictures, so there's no text to pull out; that's what
   [`pdftext-ocr`](ocr) is for, kept separate because it needs a neural network and its model files.
 - Image codecs (JPEG and friends) aren't decoded here, and there's no rendering to pixels.
-- No writing PDFs (apart from the decrypted copy).
+- No making PDFs from scratch, only copies of ones it has read (joined, stamped, decrypted).
 
 ## Try it
 

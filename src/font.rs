@@ -57,6 +57,9 @@ pub(crate) struct Font {
     descent: f64,
 }
 
+/// The most widths a composite font may set through ranges.
+const MAX_RANGE_WIDTHS: i64 = 16 * 65_536;
+
 impl Font {
     pub fn load(doc: &Document, dict: &Dictionary) -> Self {
         let subtype = dict.name(b"Subtype").unwrap_or(b"Type1").to_vec();
@@ -232,6 +235,8 @@ impl Font {
         if let Object::Array(w) = doc.dict_get(&cid_font, b"W") {
             let items: Vec<Object> = w.iter().map(|o| doc.resolve(o)).collect();
             let mut i = 0;
+            // Widths given as ranges, in all: a few bytes ask for 65,536 of them, so a hostile file could ask for billions.
+            let mut in_ranges = 0;
             while i < items.len() {
                 let Some(first) = items[i].as_i64() else {
                     i += 1;
@@ -241,7 +246,7 @@ impl Font {
                     Some(Object::Array(list)) => {
                         for (k, w) in list.iter().enumerate() {
                             if let Some(w) = doc.resolve(w).as_f64() {
-                                widths.insert(first as u32 + k as u32, w);
+                                widths.insert((first as u32).wrapping_add(k as u32), w);
                             }
                         }
                         i += 2;
@@ -249,7 +254,9 @@ impl Font {
                     Some(last) if last.as_i64().is_some() => {
                         let last = last.as_i64().unwrap_or(first);
                         let w = items.get(i + 2).and_then(Object::as_f64).unwrap_or(default_width);
-                        if last - first <= 65_536 {
+                        let span = last.saturating_sub(first);
+                        if span <= 65_536 && in_ranges < MAX_RANGE_WIDTHS {
+                            in_ranges += span.max(0);
                             for cid in first..=last {
                                 widths.insert(cid as u32, w);
                             }

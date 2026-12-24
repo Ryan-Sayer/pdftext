@@ -1,6 +1,7 @@
 //! Opening a file: the cross-reference (tables, streams, hybrids, update chains), object streams,
 //! decryption, and rebuilding the whole index by scanning when the file lies about where things are.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
@@ -42,6 +43,15 @@ const MAX_OBJECT_NUMBER: u32 = 8_000_000;
 
 /// How deep references may chain before a file is treated as cyclic.
 const MAX_RESOLVE: usize = 32;
+
+/// How many object streams may need one another to be read. Real ones need none.
+const MAX_NESTED_STREAMS: usize = 16;
+
+thread_local! {
+    /// The object streams this thread is in the middle of reading: (document, stream). A damaged or hostile file can
+    /// put what is needed to read a stream inside that same stream.
+    static READING: RefCell<Vec<(usize, u32)>> = const { RefCell::new(Vec::new()) };
+}
 
 impl Document {
     /// Opens a document that needs no password (or only the empty one).
@@ -136,6 +146,11 @@ impl Document {
         &self.trailer
     }
 
+    /// The file as it was given.
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.data
+    }
+
     /// Whether the file was encrypted.
     pub fn is_encrypted(&self) -> bool {
         self.trailer.contains(b"Encrypt")
@@ -149,7 +164,7 @@ impl Document {
             Entry::InFile(offset) => {
                 let length = |o: &Object| match o {
                     Object::Integer(i) => Some(*i),
-                    Object::Reference(r) if *r != id => self.get(*r).as_i64(),
+                    Object::Reference(r) if *r != id => self.length_at(*r),
                     _ => None,
                 };
                 let Some((found, mut object)) = lexer::parse_indirect(&self.data, offset, &length) else { return Object::Null };
@@ -167,12 +182,37 @@ impl Document {
         }
     }
 
+    /// An indirect `/Length`. It has to be a plain number, so its own object is read without following any length there:
+    /// two streams that name each other as their length would otherwise go round forever.
+    fn length_at(&self, id: ObjectId) -> Option<i64> {
+        match self.entries.get(&id.number).copied()? {
+            Entry::Free => None,
+            Entry::InFile(offset) => {
+                let (found, object) = lexer::parse_indirect(&self.data, offset, &|o| o.as_i64())?;
+                if found.number == id.number { object.as_i64() } else { None }
+            }
+            Entry::InStream { stream, index } => self.in_object_stream(stream, id.number, index).as_i64(),
+        }
+    }
+
     fn in_object_stream(&self, stream: u32, number: u32, index: usize) -> Object {
         let cached = self.object_streams.read().ok().and_then(|m| m.get(&stream).cloned());
         let objects = match cached {
             Some(o) => o,
             None => {
+                let key = (std::ptr::from_ref(self) as usize, stream);
+                let begun = READING.with_borrow_mut(|reading| {
+                    let ok = !reading.contains(&key) && reading.len() < MAX_NESTED_STREAMS;
+                    if ok {
+                        reading.push(key);
+                    }
+                    ok
+                });
+                if !begun {
+                    return Object::Null;
+                }
                 let parsed = Arc::new(self.parse_object_stream(stream));
+                READING.with_borrow_mut(|reading| reading.pop());
                 if let Ok(mut map) = self.object_streams.write() {
                     map.insert(stream, parsed.clone());
                 }
@@ -186,12 +226,17 @@ impl Document {
     }
 
     fn parse_object_stream(&self, number: u32) -> Vec<(u32, Object)> {
+        // A stream is never itself inside an object stream (§7.5.7).
+        if !matches!(self.entries.get(&number), Some(Entry::InFile(_))) {
+            return Vec::new();
+        }
         let Object::Stream(stream) = self.get(ObjectId::new(number, 0)) else { return Vec::new() };
         let data = self.decode_stream(&stream);
         let n = stream.dict.get(b"N").and_then(Object::as_i64).unwrap_or(0).max(0) as usize;
         let first = stream.dict.get(b"First").and_then(Object::as_i64).unwrap_or(0).max(0) as usize;
         let mut header = Lexer::new(&data[..first.min(data.len())]);
-        let mut pairs = Vec::with_capacity(n);
+        // `N` is the file's word: no more objects than there are bytes.
+        let mut pairs = Vec::with_capacity(n.min(data.len()));
         for _ in 0..n {
             let (Some(Token::Object(Object::Integer(num))), Some(Token::Object(Object::Integer(off)))) =
                 (header.next_token(), header.next_token())
@@ -203,7 +248,7 @@ impl Document {
         pairs
             .into_iter()
             .map(|(num, off)| {
-                let mut l = Lexer::at(&data, (first + off).min(data.len()));
+                let mut l = Lexer::at(&data, first.saturating_add(off).min(data.len()));
                 (num, l.parse_object().unwrap_or_default())
             })
             .collect()
@@ -248,18 +293,36 @@ impl Document {
         let Some(catalog) = self.catalog() else { return out };
         let Some(root) = catalog.get(b"Pages") else { return out };
         let mut seen = HashSet::new();
-        self.collect_pages(root, Inherited::default(), &mut seen, &mut out);
+        // Depth first with its own stack: the tree can be as deep as a hostile file likes.
+        let mut levels = vec![(vec![root.clone()].into_iter(), Inherited::default())];
+        while let Some((nodes, inherited)) = levels.last_mut() {
+            let Some(node) = nodes.next() else {
+                levels.pop();
+                continue;
+            };
+            let inherited = inherited.clone();
+            if let Some(below) = self.page_node(&node, inherited, &mut seen, &mut out) {
+                levels.push(below);
+            }
+        }
         out
     }
 
-    fn collect_pages<'d>(&'d self, node: &Object, inherited: Inherited, seen: &mut HashSet<ObjectId>, out: &mut Vec<Page<'d>>) {
+    /// Reads one node of the page tree: a page goes on the list, a branch gives back its kids and what they inherit.
+    fn page_node<'d>(
+        &'d self,
+        node: &Object,
+        inherited: Inherited,
+        seen: &mut HashSet<ObjectId>,
+        out: &mut Vec<Page<'d>>,
+    ) -> Option<(std::vec::IntoIter<Object>, Inherited)> {
         if let Some(id) = node.as_reference()
             && !seen.insert(id)
         {
-            return;
+            return None;
         }
         let resolved = self.resolve(node);
-        let Some(dict) = resolved.as_dict() else { return };
+        let dict = resolved.as_dict()?;
         let mut here = inherited;
         if let Some(r) = dict.get(b"Resources") {
             here.resources = Some(self.resolve(r));
@@ -277,12 +340,17 @@ impl Document {
         let kids = dict.get(b"Kids").map(|k| self.resolve(k));
         let is_page = dict.name(b"Type") == Some(b"Page") || (kids.is_none() && dict.contains(b"Contents"));
         if is_page {
-            out.push(Page::new(self, out.len() + 1, dict.clone(), here));
-        } else if let Some(Object::Array(kids)) = kids {
-            for kid in &kids {
-                self.collect_pages(kid, here.clone(), seen, out);
+            out.push(Page::new(self, node.as_reference(), out.len() + 1, dict.clone(), here));
+        } else if let Some(Object::Array(list)) = kids {
+            // A list of kids under two branches is a loop too, when the branches in it have no number of their own.
+            if let Some(id) = dict.get(b"Kids").and_then(Object::as_reference)
+                && !seen.insert(id)
+            {
+                return None;
             }
+            return Some((list.into_iter(), here));
         }
+        None
     }
 }
 
@@ -346,7 +414,7 @@ type Section = (Vec<(u32, Entry)>, Dictionary);
 fn read_xref_section(data: &[u8], offset: usize) -> Option<Section> {
     let mut l = Lexer::at(data, offset);
     l.skip_whitespace();
-    if data[l.pos..].starts_with(b"xref") {
+    if l.rest().starts_with(b"xref") {
         l.pos += 4;
         return read_xref_table(&mut l);
     }
@@ -357,7 +425,7 @@ fn read_xref_table(l: &mut Lexer) -> Option<Section> {
     let mut entries = Vec::new();
     loop {
         l.skip_whitespace();
-        if l.data[l.pos..].starts_with(b"trailer") {
+        if l.rest().starts_with(b"trailer") {
             l.pos += b"trailer".len();
             let dict = l.parse_object()?.as_dict()?.clone();
             return Some((entries, dict));
@@ -378,7 +446,7 @@ fn read_xref_table(l: &mut Lexer) -> Option<Section> {
             };
             // An in-use entry pointing at offset zero is a broken writer's free entry.
             let entry = if entry == Entry::InFile(0) { Entry::Free } else { entry };
-            entries.push(((first + i) as u32, entry));
+            entries.push((first.wrapping_add(i) as u32, entry));
         }
     }
 }
@@ -399,7 +467,7 @@ fn read_xref_stream(data: &[u8], offset: usize) -> Option<Section> {
         Some(a) => a.iter().filter_map(Object::as_i64).collect(),
         None => vec![0, size],
     };
-    let row = w[0] + w[1] + w[2];
+    let row = w[0].checked_add(w[1])?.checked_add(w[2])?;
     if row == 0 {
         return None;
     }
@@ -418,7 +486,7 @@ fn read_xref_stream(data: &[u8], offset: usize) -> Option<Section> {
                 2 => Entry::InStream { stream: a as u32, index: b as usize },
                 _ => Entry::Free,
             };
-            entries.push(((first + i) as u32, entry));
+            entries.push((first.wrapping_add(i) as u32, entry));
         }
     }
     Some((entries, stream.dict.clone()))
@@ -522,7 +590,7 @@ fn rebuild(data: &[u8]) -> Option<(HashMap<u32, Entry>, Dictionary)> {
 }
 
 /// The `1.x` of the `%PDF-1.x` header, `1.7` when there is none.
-fn header_version(data: &[u8]) -> String {
+pub(crate) fn header_version(data: &[u8]) -> String {
     let head = &data[..data.len().min(1024)];
     lexer::find(head, 0, b"%PDF-")
         .map(|at| &head[at + 5..])
